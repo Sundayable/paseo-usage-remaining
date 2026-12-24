@@ -12,8 +12,12 @@ export const CLAUDE_MIN_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_COOLDOWN_MS = 60 * 60_000;
 const FORBIDDEN_COOLDOWN_MS = 6 * 60 * 60_000;
 const SAMPLE_TTL_MS = 6 * 60 * 60_000;
+// At most one probe per half hour may cut a 429 hold short, whatever the evidence.
+export const EARLY_PROBE_INTERVAL_MS = 30 * 60_000;
 
 type Sample = { rows: RemainingRow[]; at: number };
+/** Outlives the sample, so a multi-day limit keeps its name and reset time. */
+type QuotaLimit = { window: RemainingRow["group"]; resetIso: string; at: number };
 export type ClaudePollState = {
   tokenCooldowns: Record<string, number>;
   lastAttempts: Record<string, number>;
@@ -22,6 +26,8 @@ export type ClaudePollState = {
   headerAttempts: Record<string, number>;
   headerCooldowns: Record<string, number>;
   headerErrors: Record<string, string>;
+  headerEarlyProbes: Record<string, number>;
+  headerLimits: Record<string, QuotaLimit>;
   legacyLastAt?: number;
 };
 
@@ -30,7 +36,7 @@ export function credentialKey(token: string): string {
 }
 
 export function emptyClaudeState(): ClaudePollState {
-  return { tokenCooldowns: {}, lastAttempts: {}, samples: {}, errors: {}, headerAttempts: {}, headerCooldowns: {}, headerErrors: {} };
+  return { tokenCooldowns: {}, lastAttempts: {}, samples: {}, errors: {}, headerAttempts: {}, headerCooldowns: {}, headerErrors: {}, headerEarlyProbes: {}, headerLimits: {} };
 }
 
 // Retain old cooldowns, but never migrate the old unscoped 100% rows into a
@@ -55,13 +61,17 @@ export function restoreClaudeState(raw: unknown, now = Date.now()): ClaudePollSt
   for (const [key, error] of Object.entries(saved.errors ?? {})) {
     if (/^[a-f0-9]{16}$/.test(key) && /^(HTTP \d{3}( \(missing user:profile scope\))?|network error|no usage data)$/.test(error)) state.errors[key] = error;
   }
-  for (const name of ["headerAttempts", "headerCooldowns"] as const) {
+  for (const name of ["headerAttempts", "headerCooldowns", "headerEarlyProbes"] as const) {
     for (const [key, value] of Object.entries(saved[name] ?? {})) {
       if (/^[a-f0-9]{16}$/.test(key) && Number.isFinite(value)) state[name][key] = value;
     }
   }
   for (const [key, error] of Object.entries(saved.headerErrors ?? {})) {
     if (/^[a-f0-9]{16}$/.test(key) && /^(HTTP \d{3}|network error|no quota headers)$/.test(error)) state.headerErrors[key] = error;
+  }
+  for (const [key, limit] of Object.entries(saved.headerLimits ?? {})) {
+    if (/^[a-f0-9]{16}$/.test(key) && limit && (limit.window === "session" || limit.window === "weekly") &&
+        Number.isFinite(limit.at) && Date.parse(limit.resetIso) > now) state.headerLimits[key] = limit;
   }
   return state;
 }
@@ -76,11 +86,24 @@ export function retryDelay(value: string | null, now: number): number {
   return DEFAULT_COOLDOWN_MS;
 }
 
+/** Which window rejected the request; null for a 429 that is not a quota limit. */
+export function rejectedWindow(headers: Headers, rows: RemainingRow[], at: number): QuotaLimit | null {
+  const live = (row?: RemainingRow) => row?.resetIso && Date.parse(row.resetIso) > at ? row : undefined;
+  const claim = headers.get("anthropic-ratelimit-unified-representative-claim") ?? "";
+  const claimed = claim === "five_hour" ? "session" : claim.startsWith("seven_day") ? "weekly" : null;
+  const row = live(rows.find((r) => r.group === claimed)) ??
+    live(rows.find((r) => r.group === "weekly" && r.remainingPct === 0)) ??
+    live(rows.find((r) => r.group === "session" && r.remainingPct === 0));
+  return row ? { window: row.group, resetIso: row.resetIso!, at } : null;
+}
+
 type Dependencies = {
   readCredentials(): Promise<{ creds: ClaudeCredential[]; loginRecord: boolean }>;
   request(token: string): Promise<Response>;
   parse(body: unknown): RemainingRow[];
   headerProbe?: { request(token: string): Promise<Response>; parse(headers: Headers): RemainingRow[] };
+  /** Local proof that this credential was served again after `since`; no provider call. */
+  servedSince?(key: string, since: number): Promise<boolean>;
   fallback(): RemainingRow[];
   signedOut(): RemainingRow[];
   state: ClaudePollState;
@@ -105,6 +128,23 @@ export function createClaudePoller(deps: Dependencies): () => Promise<RemainingR
     return rows.some((row) => row.status === "available") ? rows : null;
   }
 
+  function activeLimit(key: string): QuotaLimit | null {
+    const limit = state.headerLimits[key];
+    return limit && Date.parse(limit.resetIso) > now() ? limit : null;
+  }
+
+  // A limit can be lifted before its announced reset. Only a 429 hold may end
+  // early: an auth failure (401/403) always waits out its own cooldown.
+  async function liftedEarly(key: string): Promise<boolean> {
+    const at = now();
+    const since = state.headerAttempts[key];
+    if (!deps.servedSince || since == null || (state.headerCooldowns[key] ?? 0) <= at ||
+        /^HTTP 40[13]$/.test(state.headerErrors[key] ?? "") ||
+        at - since < CLAUDE_MIN_INTERVAL_MS ||
+        at - (state.headerEarlyProbes[key] ?? -Infinity) < EARLY_PROBE_INTERVAL_MS) return false;
+    return deps.servedSince(key, since).catch(() => false);
+  }
+
   function decorate(rows: RemainingRow[], cred: ClaudeCredential, reason?: string, observedAt?: number): RemainingRow[] {
     const isWorker = cred.source === "env";
     const source = isWorker ? "workers" : "fallback";
@@ -114,7 +154,9 @@ export function createClaudePoller(deps: Dependencies): () => Promise<RemainingR
       observedAt != null ? `cached usage · observed ${new Date(observedAt).toISOString()}` : undefined,
       reason,
     ].filter(Boolean).join(" · ");
-    return rows.map((row) => ({ ...row, observedAt: state.samples[credentialKey(cred.token)]?.at ?? null, label: `${row.label} (${source})`, detail: [detail, row.detail].filter(Boolean).join(" · ") }));
+    const key = credentialKey(cred.token);
+    const limit = activeLimit(key);
+    return rows.map((row) => ({ ...row, ...(limit ? { limit: { window: limit.window, resetIso: limit.resetIso } } : {}), observedAt: state.samples[key]?.at ?? null, label: `${row.label} (${source})`, detail: [detail, row.detail].filter(Boolean).join(" · ") }));
   }
 
   async function poll(): Promise<RemainingRow[]> {
@@ -123,6 +165,7 @@ export function createClaudePoller(deps: Dependencies): () => Promise<RemainingR
     const ordered = [...creds].sort((a, b) => Number(b.source === "env") - Number(a.source === "env"));
     const seen = new Set<string>();
     let workerReason: string | undefined;
+    let workerLimit: QuotaLimit | null = null;
     let lastUnavailable: { cred: ClaudeCredential; reason: string } | undefined;
     for (const cred of ordered) {
       const at = now();
@@ -182,10 +225,17 @@ export function createClaudePoller(deps: Dependencies): () => Promise<RemainingR
       // Usage-read cooldowns do not apply to the separately authorized minimal
       // inference probe. Its own persisted limits include failed attempts.
       if (cred.source === "env" && reason && deps.headerProbe) {
+        const early = await liftedEarly(key);
+        // Checked and claimed without an await in between: the workers and Team
+        // pollers share this state and must not both send a probe.
         const probeAt = now();
-        if (probeAt - (state.headerAttempts[key] ?? -Infinity) >= CLAUDE_MIN_INTERVAL_MS &&
-            (state.headerCooldowns[key] ?? 0) <= probeAt) {
+        const held = (state.headerCooldowns[key] ?? 0) > probeAt;
+        if (probeAt - (state.headerAttempts[key] ?? -Infinity) >= CLAUDE_MIN_INTERVAL_MS && (!held || early)) {
           state.headerAttempts[key] = probeAt;
+          if (held) {
+            state.headerEarlyProbes[key] = probeAt;
+            deps.log?.("a worker was served during the 429 hold; probing once early");
+          }
           deps.changed();
           await deps.persist?.();
           let probeError: string;
@@ -195,6 +245,12 @@ export function createClaudePoller(deps: Dependencies): () => Promise<RemainingR
             // Read metadata only; never retain generated content or error bodies.
             await response.body?.cancel();
             if (response.status === 429) state.headerCooldowns[key] = now() + Math.max(CLAUDE_MIN_INTERVAL_MS, retryDelay(response.headers.get("retry-after"), now()));
+            if (response.ok) {
+              delete state.headerCooldowns[key];
+              delete state.headerLimits[key];
+            }
+            const limit = response.status === 429 ? rejectedWindow(response.headers, rows, now()) : null;
+            if (limit) state.headerLimits[key] = limit;
             if (response.status === 401 || response.status === 403) state.headerCooldowns[key] = now() + FORBIDDEN_COOLDOWN_MS;
             if ((response.ok || response.status === 429) && rows.some((row) => row.status === "available")) {
               state.samples[key] = { rows, at: now() };
@@ -215,6 +271,7 @@ export function createClaudePoller(deps: Dependencies): () => Promise<RemainingR
       }
       const sample = cached(key, now());
       if (sample) return decorate(sample, cred, [workerReason, reason].filter(Boolean).join(" · "), reason ? state.samples[key].at : undefined);
+      if (cred.source === "env") workerLimit = activeLimit(key);
       if (cred.source === "env") workerReason = `worker usage unavailable${cred.description ? ` (${cred.description})` : ""} · ${reason ?? "waiting for next poll"}`;
       lastUnavailable = { cred, reason: reason ?? "waiting for next poll" };
     }
@@ -222,7 +279,19 @@ export function createClaudePoller(deps: Dependencies): () => Promise<RemainingR
     if (!creds.some((cred) => cred.source === "env") && loginRecord &&
         !creds.some((cred) => cred.expiresAt == null || cred.expiresAt > now() + 30_000)) return deps.signedOut();
     if (workerReason) {
-      return deps.fallback().map((row) => ({ ...row, label: `${row.label} (workers)`, remainingText: row.id === "claude_session" ? "unavailable" : "—", status: "error" as const, detail: workerReason }));
+      const limit = workerLimit;
+      return deps.fallback().map((row) => {
+        const limited = limit?.window === row.group && row.brand === "claude";
+        return {
+          ...row,
+          label: `${row.label} (workers)`,
+          remainingText: limited ? "limit reached" : row.id === "claude_session" && !limit ? "unavailable" : "—",
+          status: "error" as const,
+          detail: workerReason!,
+          ...(limited ? { resetIso: limit!.resetIso } : {}),
+          ...(limit ? { observedAt: limit.at, limit: { window: limit.window, resetIso: limit.resetIso } } : {}),
+        };
+      });
     }
     if (lastUnavailable) return decorate(deps.fallback().map((row) => ({ ...row, status: "error" as const })), lastUnavailable.cred, lastUnavailable.reason);
     return deps.fallback();

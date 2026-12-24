@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { RemainingRow, UsageSnapshot } from "../shared/usage";
 import { createClaudePoller, credentialKey, emptyClaudeState, restoreClaudeState, type ClaudeCredential } from "./claude-poll.ts";
+import { claudeServedSince } from "./claude-evidence.ts";
 export type { ClaudeCredential } from "./claude-poll.ts";
 
 const execFileAsync = promisify(execFile);
@@ -249,6 +250,7 @@ const claudeDependencies = {
     }),
     parse: parseClaudeHeaders,
   },
+  servedSince: (key: string, since: number) => claudeServedSince(key, since),
   fallback: claudeFallbackRows,
   signedOut: claudeSignedOutRows,
   changed: saveCache,

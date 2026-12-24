@@ -113,3 +113,12 @@ cache fallback. Typecheck passed on DanDesktop; parser/poller and provider-pill
 checks passed. Full Windows suite has Unix credential-mode fixture failures;
 baseline comparison and independent Opus review are recorded in the PR.
 No main merge, installed-plugin update or live bridge reload is authorized here.
+
+## 2026-12-24 Claude rows missing after an early limit lift
+- Symptom: the Telegram card showed Claude as unavailable with no time from 2026-12-23.
+- Cause: the Haiku probe got the weekly-limit 429 on 2026-12-22 19:50 Vancouver and was held for
+  the full Retry-After (2026-12-24 16:00). The sample expired after six hours. The account served
+  workers again from 2026-12-23 12:22, but nothing could end the hold early.
+- Fix: `server/claude-evidence.ts` (local proof of service), one bounded early probe, and a
+  persisted `headerLimits` entry that keeps the limited window and reset time on the rows.
+- The Telegram card needs its own bridge change to print the `limit` field.
