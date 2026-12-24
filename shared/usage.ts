@@ -16,6 +16,8 @@ export const RemainingRowSchema = z.object({
   tone: RemainingToneSchema,
   status: z.enum(["available", "unavailable", "error"]),
   observedAt: z.number().nullable().optional(),
+  // The account is rejecting requests until resetIso because this window is used up.
+  limit: z.object({ window: z.enum(["session", "weekly"]), resetIso: z.string() }).optional(),
   accountScope: z.literal("sundayable-team").optional(),
 });
 
